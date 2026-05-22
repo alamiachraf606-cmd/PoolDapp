@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Donation Pool</title>
+  <style>
+    :root {
+      --bg: #f6f2ea;
+      --ink: #1c1c1c;
+      --muted: #6b6b6b;
+      --accent: #0ea5a5;
+      --accent-2: #f97316;
+      --panel: #ffffff;
+      --border: #e6dfd4;
+    }
+    body {
+      margin: 0;
+      font-family: "Source Serif 4", "Iowan Old Style", "Palatino Linotype", serif;
+      color: var(--ink);
+      background:
+        radial-gradient(900px 500px at -10% -10%, #ffe7c2 0%, transparent 60%),
+        radial-gradient(800px 500px at 110% 0%, #d9fff7 0%, transparent 55%),
+        var(--bg);
+    }
+    .wrap {
+      max-width: 720px;
+      margin: 2.5rem auto 4rem;
+      padding: 0 1.25rem;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+    }
+    h1 {
+      margin: 0;
+      font-size: 2.2rem;
+      letter-spacing: -0.02em;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 1.25rem 1.25rem 1.5rem;
+      box-shadow: 0 12px 28px rgba(0,0,0,0.07);
+    }
+    .row { margin: 0.5rem 0; }
+    .meta { color: var(--muted); font-size: 0.95rem; }
+    button {
+      padding: 0.6rem 1rem;
+      font-size: 1rem;
+      cursor: pointer;
+      background: var(--ink);
+      color: #fff;
+      border: none;
+      border-radius: 10px;
+    }
+    button.secondary {
+      background: var(--accent);
+    }
+    input[type=number] {
+      padding: 0.55rem 0.7rem;
+      font-size: 1rem;
+      width: 8rem;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    code {
+      background: #f3eee6;
+      padding: 0 4px;
+      border-radius: 4px;
+    }
+    .bar {
+      height: 14px;
+      background: #efe8dc;
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 0.5rem 0 0.75rem;
+    }
+    .bar > div {
+      height: 100%;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 0.4s ease;
+      width: 0;
+    }
+    #log {
+      background: #121212;
+      color: #c7f9cf;
+      padding: 0.8rem;
+      border-radius: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-size: 0.85rem;
+      white-space: pre-wrap;
+      max-height: 220px;
+      overflow: auto;
+      margin-top: 1rem;
+    }
+    .actions {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    @media (max-width: 560px) {
+      header { flex-direction: column; align-items: flex-start; }
+      h1 { font-size: 1.8rem; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Donation Pool</h1>
+      <button id="connect">Connect MetaMask</button>
+    </header>
+
+    <div class="card">
+      <div class="row meta">Account: <span id="account">not connected</span></div>
+      <div class="row">Beneficiary: <code id="beneficiary">…</code></div>
+      <div class="row">Raised: <code id="raised">…</code> / <code id="target">…</code> ETH
+        (<code id="progress">…</code>%)</div>
+      <div class="bar"><div id="barFill"></div></div>
+      <div class="row">Your donations so far: <code id="mine">…</code> ETH</div>
+
+      <div class="row actions">
+        <input id="amount" type="number" step="0.001" min="0.001" placeholder="0.01">
+        <button class="secondary" id="donate">Donate ETH</button>
+        <button id="withdraw" hidden>Withdraw to beneficiary</button>
+      </div>
+      <div class="row meta" id="status"></div>
+      <div id="log"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { BrowserProvider, Contract, formatEther, parseEther }
+      from "https://cdn.jsdelivr.net/npm/ethers@6/+esm";
+
+    // ── 1. PASTE YOUR DEPLOY OUTPUT HERE ─────────────────────────
+    const CONTRACT_ADDRESS = "0xE610f71d44455de59978502cb1B4abc963AeA446";
+    const ABI = [
+      "function owner() view returns (address)",
+      "function beneficiary() view returns (address)",
+      "function targetAmount() view returns (uint256)",
+      "function totalRaised() view returns (uint256)",
+      "function withdrawn() view returns (bool)",
+      "function donations(address) view returns (uint256)",
+      "function progressPercent() view returns (uint256)",
+      "function isTargetReached() view returns (bool)",
+      "function donate() payable",
+      "function withdraw()",
+      "event Donated(address indexed donor, uint256 amount, uint256 newTotal)",
+      "event TargetReached(uint256 finalAmount)",
+      "event Withdrawn(address indexed by, uint256 amount)"
+    ];
+
+    const log = (...a) => {
+      document.getElementById("log").textContent += a.join(" ") + "\n";
+    };
+
+    const SEPOLIA_CHAIN_ID = "0xaa36a7";
+    let provider, signer, account, readonly, writable;
+
+    document.getElementById("connect").addEventListener("click", async () => {
+      try {
+        if (!window.ethereum) { alert("Install MetaMask"); return; }
+        provider = new BrowserProvider(window.ethereum);
+        await provider.send("eth_requestAccounts", []);
+
+        const chainId = await provider.send("eth_chainId", []);
+        if (chainId !== SEPOLIA_CHAIN_ID) {
+          log("wrong network: switch MetaMask to Sepolia");
+          document.getElementById("status").textContent = "Wrong network. Switch MetaMask to Sepolia.";
+          return;
+        }
+
+        const code = await provider.send("eth_getCode", [CONTRACT_ADDRESS, "latest"]);
+        if (!code || code === "0x") {
+          log("contract not found on Sepolia at", CONTRACT_ADDRESS);
+          document.getElementById("status").textContent = "Contract not found on Sepolia.";
+          return;
+        }
+
+        signer = await provider.getSigner();
+        account = await signer.getAddress();
+        document.getElementById("account").textContent = account;
+
+        readonly = new Contract(CONTRACT_ADDRESS, ABI, provider);
+        writable = new Contract(CONTRACT_ADDRESS, ABI, signer);
+
+        await refresh();
+        subscribe();
+        log("connected as", account);
+      } catch (e) {
+        log("error:", e.shortMessage || e.message);
+      }
+    });
+
+    async function refresh() {
+      if (!readonly || !account) return;
+      const [ben, target, raised, percent, reached, withdrawn, mine] =
+        await Promise.all([
+          readonly.beneficiary(),
+          readonly.targetAmount(),
+          readonly.totalRaised(),
+          readonly.progressPercent(),
+          readonly.isTargetReached(),
+          readonly.withdrawn(),
+          readonly.donations(account)
+        ]);
+
+      document.getElementById("beneficiary").textContent = ben;
+      document.getElementById("target").textContent = formatEther(target);
+      document.getElementById("raised").textContent = formatEther(raised);
+      document.getElementById("progress").textContent = percent.toString();
+      document.getElementById("barFill").style.width = percent + "%";
+      document.getElementById("mine").textContent = formatEther(mine);
+
+      const isBeneficiary = account.toLowerCase() === ben.toLowerCase();
+      document.getElementById("withdraw").hidden = !(reached && !withdrawn && isBeneficiary);
+
+      document.getElementById("status").textContent =
+        withdrawn ? "Funds withdrawn — campaign closed." :
+        reached ? "Target reached — awaiting beneficiary withdrawal." :
+        "";
+    }
+
+    document.getElementById("donate").addEventListener("click", async () => {
+      try {
+        const ethAmount = document.getElementById("amount").value;
+        if (!ethAmount || Number(ethAmount) <= 0) {
+          log("enter a positive amount in ETH");
+          return;
+        }
+        log("sending donate(" + ethAmount + " ETH), confirm in MetaMask...");
+        const tx = await writable.donate({ value: parseEther(ethAmount) });
+        log("tx hash:", tx.hash);
+        const r = await tx.wait();
+        log("confirmed in block", r.blockNumber);
+        await refresh();
+      } catch (e) {
+        log("error:", e.shortMessage || e.message);
+      }
+    });
+
+    document.getElementById("withdraw").addEventListener("click", async () => {
+      try {
+        log("sending withdraw, confirm in MetaMask...");
+        const tx = await writable.withdraw();
+        log("tx hash:", tx.hash);
+        await tx.wait();
+        log("funds released to beneficiary");
+        await refresh();
+      } catch (e) {
+        log("error:", e.shortMessage || e.message);
+      }
+    });
+
+    function subscribe() {
+      readonly.on("Donated", (donor, amount, newTotal) => {
+        log("donated by", donor, "-", formatEther(amount), "ETH (total", formatEther(newTotal), ")");
+        refresh();
+      });
+      readonly.on("TargetReached", (finalAmount) => {
+        log("target reached:", formatEther(finalAmount), "ETH");
+        refresh();
+      });
+      readonly.on("Withdrawn", (by, amount) => {
+        log("withdrawn", formatEther(amount), "ETH by", by);
+        refresh();
+      });
+    }
+  </script>
+</body>
+</html>
